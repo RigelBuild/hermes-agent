@@ -1621,6 +1621,40 @@ class TestApprovalTimeoutIsNotConsent:
             f"hook choice should be 'timeout' on no-response, got {posts[-1][1].get('choice')!r}"
         )
 
+    def test_timeout_denies_call_and_a_following_turn_can_be_approved(self, monkeypatch):
+        """An unanswered approval denies this operation without poisoning the next turn."""
+        from tools import approval as mod
+
+        monkeypatch.setattr(mod, "_YOLO_MODE_FROZEN", False)
+        config = {"mode": "manual", "timeout": 0}
+        monkeypatch.setattr(approval_context, "_get_approval_config", lambda: config)
+        notified = []
+
+        def notify(data):
+            notified.append(data)
+            if len(notified) == 2:
+                assert mod.resolve_gateway_approval(
+                    self.SESSION_KEY, "once", request_id=data["request_id"]
+                ) == 1
+
+        mod.register_gateway_notify(self.SESSION_KEY, notify)
+        try:
+            first = mod.check_all_command_guards("rm -rf /important", "local")
+            assert first["approved"] is False
+            assert first["user_consent"] is False
+            assert first["outcome"] == "timeout"
+            pattern_key = notified[0]["pattern_key"]
+            assert mod.is_approved(self.SESSION_KEY, pattern_key) is False
+
+            config["timeout"] = 60
+            following = mod.check_all_command_guards("rm -rf /important", "local")
+        finally:
+            mod.unregister_gateway_notify(self.SESSION_KEY)
+
+        assert len(notified) == 2
+        assert following["approved"] is True
+        assert mod.is_approved(self.SESSION_KEY, pattern_key) is False
+
     def test_explicit_deny_carries_same_no_consent_shape(self, monkeypatch):
         """An explicit /deny must produce the same shape as timeout —
         the agent should treat both identically."""
