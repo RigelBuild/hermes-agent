@@ -82,15 +82,24 @@ def has_mutation_receipt(db, principal_id, session_id, request_id):
 _TRANSCRIPT_FIELDS = frozenset({'messages', 'last_reasoning', 'tools', '_turn_user_row'})
 
 
+def _drop_side_keys(conn, admission_id, text):
+    """Delete the side keys of a stored result row (``transcript_keys``) once its transcript is
+    stripped or its session retired: the row no longer refers to them."""
+    from hermes_state_terminal import transcript_keys
+    for key in transcript_keys(admission_id, json.loads(text)):
+        conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
+
+
 def _compact_result(conn, admission_id):
     """A retired result keeps the exact-retry outcome (final response, flags, usage/accounting)
     but not the transcript copies a turn result carries (cumulative ``messages``, reasoning, the
     settled ``_turn_user_row``)."""
-    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_result
+    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_stored
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
     if saved is None:
         return
-    value = load_result(saved[0])
+    value = load_stored(conn, admission_id, saved[0])
+    _drop_side_keys(conn, admission_id, saved[0])
     result = value.get('result')
     if isinstance(result, dict):
         value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
@@ -105,7 +114,7 @@ def compact_settled_results(conn, *, keep=RESULT_KEEP_TURNS):
     """Strip the transcript copies from every terminal result except each session's newest *keep*
     turns (by admission ``seq``). Idempotent: a stripped row rewrites to the same value. Returns the
     number of rows changed. Runs in the startup and nightly maintenance pass."""
-    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_result
+    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_stored
     stale = conn.execute(
         "SELECT admission_id FROM (SELECT admission_id, ROW_NUMBER() OVER "
         "(PARTITION BY target_session_id ORDER BY seq DESC) AS rn FROM session_admissions "
@@ -115,10 +124,11 @@ def compact_settled_results(conn, *, keep=RESULT_KEEP_TURNS):
         saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
         if saved is None:
             continue
-        value = load_result(saved[0])
+        value = load_stored(conn, admission_id, saved[0])
         result = value.get('result')
         if not isinstance(result, dict) or not (_TRANSCRIPT_FIELDS & result.keys()):
             continue
+        _drop_side_keys(conn, admission_id, saved[0])
         value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
         conn.execute('UPDATE state_meta SET value=? WHERE key=?',
                      (_json(encode_result(value)), RESULT_PREFIX + admission_id))
