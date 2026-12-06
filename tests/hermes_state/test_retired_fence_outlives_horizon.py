@@ -98,3 +98,49 @@ def test_a_permanent_marker_an_earlier_release_wrote_for_a_swept_api_session_sta
         assert db.get_meta(RETIRED_PREFIX + "user-42") is not None
         with db._read_ctx() as conn:
             assert create_conflict(conn, "user-42") == ("session_deleted", "Session was deleted; its id cannot be reused")
+
+
+def _policy_row(db, sid):
+    import json
+    from hermes_state_local import POLICY_PREFIX
+    db.set_meta(POLICY_PREFIX + sid, json.dumps({"session_id": sid, "entry": {"session_id": sid}}))
+
+
+def test_a_retired_policy_older_than_the_horizon_is_pruned(tmp_path):
+    """Nemo ruling (RIG-16716): a local policy row is pruned only when its session is retired, the
+    retirement is older than the 7-day horizon, and no live admission remains."""
+    from hermes_state_local import POLICY_PREFIX
+    from hermes_state_mutation_retirement import RETIRED_PREFIX, prune_retired_tombstones
+    import json
+    with SessionDB(tmp_path / "state.db") as db:
+        _policy_row(db, "old")
+        db.set_meta(RETIRED_PREFIX + "old", json.dumps({"retired_at": time.time() - 8 * 86400}))
+        db._execute_write(lambda conn: prune_retired_tombstones(conn))
+        assert db.get_meta(POLICY_PREFIX + "old") is None
+
+
+def test_a_retired_policy_inside_the_horizon_is_kept(tmp_path):
+    from hermes_state_local import POLICY_PREFIX
+    from hermes_state_mutation_retirement import RETIRED_PREFIX, prune_retired_tombstones
+    import json
+    with SessionDB(tmp_path / "state.db") as db:
+        _policy_row(db, "young")
+        db.set_meta(RETIRED_PREFIX + "young", json.dumps({"retired_at": time.time() - 2 * 86400}))
+        db._execute_write(lambda conn: prune_retired_tombstones(conn))
+        assert db.get_meta(POLICY_PREFIX + "young") is not None
+
+
+def test_a_retired_policy_with_a_live_admission_is_kept(tmp_path):
+    """A live session_admissions row (queued/started/unknown) means the policy is in use: kept."""
+    import json
+    from hermes_state_local import POLICY_PREFIX
+    from hermes_state_mutation_retirement import RETIRED_PREFIX, prune_retired_tombstones
+    with SessionDB(tmp_path / "state.db") as db:
+        _policy_row(db, "busy")
+        epoch = rt.begin_runtime_epoch(db, instance_id="owner")
+        db.create_session("busy", source="api_server")
+        rt.admit_session_input(db, epoch=epoch, principal_id="api", session_id="busy", request_id="r1",
+                               payload={"text": "queued work"})
+        db.set_meta(RETIRED_PREFIX + "busy", json.dumps({"retired_at": time.time() - 8 * 86400}))
+        db._execute_write(lambda conn: prune_retired_tombstones(conn))
+        assert db.get_meta(POLICY_PREFIX + "busy") is not None

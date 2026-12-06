@@ -470,3 +470,29 @@ def prune_retired_tombstones(conn, older_than=RETRY_HORIZON_S):
     conn.execute(f'DELETE FROM state_meta WHERE key GLOB ? AND {_EXPIRED}', (WORKER_PREFIX + '*', cutoff))
     for prefix in (RETIRED_PREFIX, ROUTE_FENCE_PREFIX):
         _reclaim_expired(conn, prefix, cutoff)
+    _reclaim_policies(conn, cutoff)
+
+
+def _reclaim_policies(conn, cutoff):
+    """Drop a local creation policy (``gateway.local_policy.v1:<sid>``) once its session *sid* is
+    retired before *cutoff* and no live admission (queued, started or unknown) still names *sid*.
+    The policy holds the launch request a cron fire reads, so a queued fire keeps it (RIG-16716)."""
+    from hermes_state_local import POLICY_PREFIX
+    for (key,) in conn.execute('SELECT key FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',)).fetchall():
+        sid = key[len(POLICY_PREFIX):]
+        marker = conn.execute('SELECT value FROM state_meta WHERE key=?', (RETIRED_PREFIX + sid,)).fetchone()
+        if marker is None or not _retired_before(marker[0], cutoff):
+            continue
+        if conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? "
+                        "AND status IN ('queued','started','unknown') LIMIT 1", (sid,)).fetchone():
+            continue
+        conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
+
+
+def _retired_before(raw, cutoff):
+    """True when the retirement marker *raw* (JSON with ``retired_at``) is older than *cutoff*."""
+    try:
+        at = json.loads(raw).get('retired_at')
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return isinstance(at, (int, float)) and at < cutoff
