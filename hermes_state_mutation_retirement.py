@@ -96,6 +96,35 @@ def _compact_result(conn, admission_id):
         value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
     conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(encode_result(value)), RESULT_PREFIX + admission_id))
 
+# Newest terminal turn results per session that keep their transcript (RIG-16048). Older results keep the
+# reply, usage and flags an exact retry reads, but not the cumulative ``messages`` or ``_turn_user_row``.
+RESULT_KEEP_TURNS = 20
+
+
+def compact_settled_results(conn, *, keep=RESULT_KEEP_TURNS):
+    """Strip the transcript copies from every terminal result except each session's newest *keep*
+    turns (by admission ``seq``). Idempotent: a stripped row rewrites to the same value. Returns the
+    number of rows changed. Runs in the startup and nightly maintenance pass."""
+    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_result
+    stale = conn.execute(
+        "SELECT admission_id FROM (SELECT admission_id, ROW_NUMBER() OVER "
+        "(PARTITION BY target_session_id ORDER BY seq DESC) AS rn FROM session_admissions "
+        "WHERE status='terminal') WHERE rn > ?", (keep,)).fetchall()
+    changed = 0
+    for (admission_id,) in stale:
+        saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
+        if saved is None:
+            continue
+        value = load_result(saved[0])
+        result = value.get('result')
+        if not isinstance(result, dict) or not (_TRANSCRIPT_FIELDS & result.keys()):
+            continue
+        value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
+        conn.execute('UPDATE state_meta SET value=? WHERE key=?',
+                     (_json(encode_result(value)), RESULT_PREFIX + admission_id))
+        changed += 1
+    return changed
+
 
 def retire_terminal_receipts(conn, session_ids):
     from hermes_state_terminal import ADMISSION_PREFIX, WORKER_PREFIX, identity_key
