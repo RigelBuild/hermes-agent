@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from hermes_state_runtime import RuntimeStoreError, _admission, _epoch, settle_session_input
 
 execution_result: ContextVar[dict | None] = ContextVar("execution_result", default=None)
-from hermes_state_terminal import RESULT_PREFIX as _RESULT_PREFIX, load_result
+from hermes_state_terminal import RESULT_PREFIX as _RESULT_PREFIX, load_stored
 
 
 def record_unexecuted_failure(reply, reason=None, error=None):
@@ -87,7 +87,7 @@ def finish_result(db, *, epoch, row, response, outcome, result=None, prepared=No
                                  (_RESULT_PREFIX + row['admission_id'],)).fetchone()
             if saved is None:
                 raise RuntimeStoreError('storage_unavailable')
-            result = load_result(saved[0])
+            result = load_stored(conn, row['admission_id'], saved[0])
             return dict(current), result['result'].get('final_response') or ''
     outcome, stored = prepared or prepare_result(row, response, outcome, result)
     # A turn the owner's restart/stop interrupted: its reason commits as a Hermes transcript notice
@@ -116,7 +116,7 @@ def admission_result(db, admission_id):
             return None
         saved = conn.execute('SELECT value FROM state_meta WHERE key=?',
                              (_RESULT_PREFIX + admission_id,)).fetchone()
-        return load_result(saved[0]) if saved else None
+        return load_stored(conn, admission_id, saved[0]) if saved else None
 
 
 def close_discarded_turn(db, conn, row, notice=None, *, replace_after=None, display_metadata=None):

@@ -124,11 +124,13 @@ def test_every_raw_result_row_read_goes_through_the_decoder(owner, monkeypatch):
     import hermes_state_terminal
     seen = []
 
-    def spy(text):
+    real = gateway.session_results.load_stored
+
+    def spy(conn, admission_id, text):
         seen.append(text)
-        return load_result(text)
-    monkeypatch.setattr(hermes_state_terminal, 'load_result', spy)
-    monkeypatch.setattr(gateway.session_results, 'load_result', spy)
+        return real(conn, admission_id, text)
+    monkeypatch.setattr(gateway.session_results, 'load_stored', spy)
+    monkeypatch.setattr(hermes_state_terminal, 'load_stored', spy)
     owner.db.create_session('gone', source='api_server')
     row, _expected = _turn(owner, 'gone', 1, [])
     assert finish_result(owner.db, epoch=owner.epoch, row=row, response='other', outcome='completed')[1] == REPLY

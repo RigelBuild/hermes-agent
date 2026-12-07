@@ -4,6 +4,7 @@ The authenticated edge supplies the original principal/target/request and frozen
 payload. A retired target permits only that exact digest, never fresh admission.
 Worker receipt reads additionally require the original private adoption proof.
 """
+import hashlib
 import hmac
 import json
 
@@ -13,6 +14,8 @@ RESULT_PREFIX = 'gateway.admission.result.v1.'
 ADMISSION_PREFIX = 'gateway.terminal_admission.v1.'
 IDENTITY_PREFIX = 'gateway.terminal_identity.v1.'
 WORKER_PREFIX = 'gateway.terminal_worker.v1.'
+API_CONTENT_PREFIX = 'gateway.admission.api_content.v1.'
+SNAPSHOT_PREFIX = 'gateway.compaction.snapshot.v1.'
 
 
 def compact_result(result, *, user_message=None):
@@ -78,12 +81,16 @@ def encode_result(result):
 
 
 def load_result(text):
-    """Decode a stored result row. Only a row carrying ``encode_result``'s exact envelope is
+    """Decode a stored result row (see ``decode_result``)."""
+    return decode_result(json.loads(text))
+
+
+def decode_result(result):
+    """Decode a parsed stored result row. Only a row carrying ``encode_result``'s exact envelope is
     decoded (to the dict it encoded, key order included); every other row, including all rows
     written before it, is returned as stored."""
-    # Decodes in place: safe only because each call parses its own copy. A cache in front of this
-    # must hand out copies, never the decoded dict itself.
-    result = json.loads(text)
+    # Decodes in place: safe only because each caller passes its own parsed copy. A cache in front
+    # of this must hand out copies, never the decoded dict itself.
     if not isinstance(result, dict) or not isinstance(envelope := result.get(_STORED), dict):
         return result
     if envelope.keys() == {'v', 'raw'} and type(envelope['v']) is int and envelope['v'] == 1:
@@ -99,6 +106,73 @@ def load_result(text):
     messages[ref] = {k: value['final_response'] if k == 'content' else v for k, v in messages[ref].items()}
     del result[_STORED]
     return result
+
+
+def transcript_keys(admission_id, raw):
+    """The state_meta keys holding a stored result row's transcript copies: its settled user row's
+    ``api_content`` and a compressed turn's snapshot. ``raw`` is the row as parsed from storage."""
+    keys = [API_CONTENT_PREFIX + admission_id]
+    body = raw.get('result') if isinstance(raw, dict) else None
+    digest = body.get('_compaction_snapshot') if isinstance(body, dict) else None
+    if isinstance(digest, str):
+        keys.append(SNAPSHOT_PREFIX + digest)
+    return keys
+
+
+def _put_meta(conn, key, value):
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
+                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, value))
+
+
+def store_result(conn, row, result):
+    """Write the settled *result* of admission *row*. The settled user row's ``api_content`` and a
+    compressed turn's ``messages`` go to their own keys, so the result row keeps neither: its
+    ``_turn_user_row`` keeps role and content, and ``_compaction_snapshot`` (the snapshot's digest)
+    takes the place of ``messages``. Retirement deletes both keys (``transcript_keys``)."""
+    admission_id = row['admission_id']
+    value = encode_result(compact_result(result, user_message=json.loads(row['payload_json']).get('text')))
+    old = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
+    for key in (transcript_keys(admission_id, json.loads(old[0])) if old is not None else [API_CONTENT_PREFIX + admission_id]):
+        conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
+    body = value.get('result')
+    if isinstance(body, dict):
+        body = dict(body)
+        user = body.get('_turn_user_row')
+        if isinstance(user, dict) and 'api_content' in user:
+            _put_meta(conn, API_CONTENT_PREFIX + admission_id, _json({'api_content': user['api_content']}))
+            body['_turn_user_row'] = {k: v for k, v in user.items() if k != 'api_content'}
+        messages = body.get('messages')
+        if body.get('_compressed') and isinstance(messages, list):
+            digest = hashlib.sha256(json.dumps({'admission': admission_id, 'messages': messages},
+                                               sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            _put_meta(conn, SNAPSHOT_PREFIX + digest, _json({'messages': messages}))
+            body = {('_compaction_snapshot' if k == 'messages' else k): (digest if k == 'messages' else v)
+                    for k, v in body.items()}
+        value = {**value, 'result': body}
+    _put_meta(conn, RESULT_PREFIX + admission_id, _json(value))
+
+
+def load_stored(conn, admission_id, text):
+    """A stored result row for a reader: ``store_result``'s side keys go back into it (the settled
+    user row's ``api_content``, a compressed turn's ``messages``), then it decodes as ``load_result``."""
+    raw = json.loads(text)
+    body = raw.get('result') if isinstance(raw, dict) else None
+    if isinstance(body, dict):
+        user = body.get('_turn_user_row')
+        side = conn.execute('SELECT value FROM state_meta WHERE key=?',
+                            (API_CONTENT_PREFIX + admission_id,)).fetchone()
+        if side is not None and isinstance(user, dict):
+            body['_turn_user_row'] = {**user, 'api_content': json.loads(side[0])['api_content']}
+        digest = body.get('_compaction_snapshot')
+        if isinstance(digest, str):
+            snap = conn.execute('SELECT value FROM state_meta WHERE key=?',
+                                (SNAPSHOT_PREFIX + digest,)).fetchone()
+            if snap is None:
+                raise RuntimeStoreError('storage_unavailable')
+            messages = json.loads(snap[0])['messages']
+            raw['result'] = {('messages' if k == '_compaction_snapshot' else k): (messages if k == '_compaction_snapshot' else v)
+                             for k, v in body.items()}
+    return decode_result(raw)
 
 
 def identity_key(principal_id, session_id, request_id):

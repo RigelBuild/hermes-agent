@@ -82,15 +82,24 @@ def has_mutation_receipt(db, principal_id, session_id, request_id):
 _TRANSCRIPT_FIELDS = frozenset({'messages', 'last_reasoning', 'tools', '_turn_user_row'})
 
 
+def _drop_side_keys(conn, admission_id, text):
+    """Delete the side keys of a stored result row (``transcript_keys``) once its transcript is
+    stripped or its session retired: the row no longer refers to them."""
+    from hermes_state_terminal import transcript_keys
+    for key in transcript_keys(admission_id, json.loads(text)):
+        conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
+
+
 def _compact_result(conn, admission_id):
     """A retired result keeps the exact-retry outcome (final response, flags, usage/accounting)
     but not the transcript copies a turn result carries (cumulative ``messages``, reasoning, the
     settled ``_turn_user_row``)."""
-    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_result
+    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_stored
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
     if saved is None:
         return
-    value = load_result(saved[0])
+    value = load_stored(conn, admission_id, saved[0])
+    _drop_side_keys(conn, admission_id, saved[0])
     result = value.get('result')
     if isinstance(result, dict):
         value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
@@ -105,7 +114,7 @@ def compact_settled_results(conn, *, keep=RESULT_KEEP_TURNS):
     """Strip the transcript copies from every terminal result except each session's newest *keep*
     turns (by admission ``seq``). Idempotent: a stripped row rewrites to the same value. Returns the
     number of rows changed. Runs in the startup and nightly maintenance pass."""
-    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_result
+    from hermes_state_terminal import RESULT_PREFIX, encode_result, load_stored
     stale = conn.execute(
         "SELECT admission_id FROM (SELECT admission_id, ROW_NUMBER() OVER "
         "(PARTITION BY target_session_id ORDER BY seq DESC) AS rn FROM session_admissions "
@@ -115,10 +124,11 @@ def compact_settled_results(conn, *, keep=RESULT_KEEP_TURNS):
         saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
         if saved is None:
             continue
-        value = load_result(saved[0])
+        value = load_stored(conn, admission_id, saved[0])
         result = value.get('result')
         if not isinstance(result, dict) or not (_TRANSCRIPT_FIELDS & result.keys()):
             continue
+        _drop_side_keys(conn, admission_id, saved[0])
         value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
         conn.execute('UPDATE state_meta SET value=? WHERE key=?',
                      (_json(encode_result(value)), RESULT_PREFIX + admission_id))
@@ -458,5 +468,31 @@ def prune_retired_tombstones(conn, older_than=RETRY_HORIZON_S):
         conn.execute('DELETE FROM state_meta WHERE key IN (?,?,?)', (key, RESULT_PREFIX + row['admission_id'],
                      identity_key(row['principal_id'], row['target_session_id'], row['request_id'])))
     conn.execute(f'DELETE FROM state_meta WHERE key GLOB ? AND {_EXPIRED}', (WORKER_PREFIX + '*', cutoff))
+    _reclaim_policies(conn, cutoff)  # before the sweep markers it reads expire below
     for prefix in (RETIRED_PREFIX, ROUTE_FENCE_PREFIX):
         _reclaim_expired(conn, prefix, cutoff)
+
+
+def _reclaim_policies(conn, cutoff):
+    """Drop a local creation policy (``gateway.local_policy.v1:<sid>``) once its session *sid* is
+    retired before *cutoff* and no live admission (queued, started or unknown) still names *sid*.
+    The policy holds the launch request a cron fire reads, so a queued fire keeps it (RIG-16716)."""
+    from hermes_state_local import POLICY_PREFIX
+    for (key,) in conn.execute('SELECT key FROM state_meta WHERE key GLOB ?', (POLICY_PREFIX + '*',)).fetchall():
+        sid = key[len(POLICY_PREFIX):]
+        marker = conn.execute('SELECT value FROM state_meta WHERE key=?', (RETIRED_PREFIX + sid,)).fetchone()
+        if marker is None or not _retired_before(marker[0], cutoff):
+            continue
+        if conn.execute("SELECT 1 FROM session_admissions WHERE target_session_id=? "
+                        "AND status IN ('queued','started','unknown') LIMIT 1", (sid,)).fetchone():
+            continue
+        conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
+
+
+def _retired_before(raw, cutoff):
+    """True when the retirement marker *raw* (JSON with ``retired_at``) is older than *cutoff*."""
+    try:
+        at = json.loads(raw).get('retired_at')
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return isinstance(at, (int, float)) and at < cutoff

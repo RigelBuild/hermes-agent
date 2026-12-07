@@ -331,6 +331,74 @@ def test_retirement_drops_the_turn_user_row_copy(tmp_path):
         assert retired['final_response'] == 'reply' and '_turn_user_row' not in retired
 
 
+def test_turn_api_content_is_its_own_state_meta_key(tmp_path):
+    """The settled user row keeps role and content. Its api_content is its own state_meta key, so the
+    replayed row is unchanged and retirement deletes the key with the row (RIG-16685 fix 2)."""
+    import json
+    with SessionDB(tmp_path / 'state.db') as db:
+        db.create_session('live', source='api_server')
+        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
+        rt.admit_session_input(db, epoch=epoch, principal_id='api', session_id='live', request_id='r1',
+                               payload={'text': 'secret ask'})
+        row = rt.claim_session_input(db, epoch=epoch, session_id='live')
+        user = {'role': 'user', 'content': 'secret ask', 'api_content': 'memory: secret ask'}
+        retain_result(db, epoch=epoch, row=row, result={'result': {
+            'final_response': 'reply', 'current_turn_user_idx': 0,
+            'messages': [user, {'role': 'assistant', 'content': 'reply'}]}})
+        aid = row['admission_id']
+        with db._read_ctx() as conn:
+            stored = json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?',
+                                             ('gateway.admission.result.v1.' + aid,)).fetchone()[0])
+            side = conn.execute('SELECT value FROM state_meta WHERE key=?',
+                                ('gateway.admission.api_content.v1.' + aid,)).fetchone()
+        assert stored['result']['_turn_user_row'] == {'role': 'user', 'content': 'secret ask'}
+        assert side is not None and json.loads(side[0]) == {'api_content': 'memory: secret ask'}
+        assert admission_result(db, aid)['result']['_turn_user_row'] == user
+        snap = db.get_session('live')
+        rt.mutate_runtime_session(db, epoch=epoch, principal_id='human', session_id='live', request_id='del',
+                                  operation='delete', payload={}, expected_revision=snap['runtime_revision'],
+                                  expected_generation=snap['runtime_generation'])
+        with db._read_ctx() as conn:
+            assert conn.execute('SELECT 1 FROM state_meta WHERE key=?',
+                                ('gateway.admission.api_content.v1.' + aid,)).fetchone() is None
+
+
+def test_compressed_turn_snapshot_is_keyed_by_digest_and_dropped_at_retirement(tmp_path):
+    """A compressed turn's rewritten transcript is its snapshot: stored under its digest, referenced
+    from the row, read back by admission_result, and deleted with the session (RIG-16685 fix 3)."""
+    import json
+    from hermes_state_terminal import RESULT_PREFIX
+    snapshot_prefix = 'gateway.compaction.snapshot.v1.'
+    rewritten = [{'role': 'user', 'content': '[CONTEXT COMPACTION] summary'},
+                 {'role': 'user', 'content': 'ask'}, {'role': 'assistant', 'content': 'reply'}]
+    with SessionDB(tmp_path / 'state.db') as db:
+        db.create_session('cmp', source='api_server')
+        epoch = rt.begin_runtime_epoch(db, instance_id='owner')
+        rt.admit_session_input(db, epoch=epoch, principal_id='api', session_id='cmp', request_id='r1',
+                               payload={'text': 'ask'})
+        row = rt.claim_session_input(db, epoch=epoch, session_id='cmp')
+        aid = row['admission_id']
+        retain_result(db, epoch=epoch, row=row, result={'result': {
+            'final_response': 'reply', '_compressed': True, 'messages': rewritten}, 'usage': {}})
+        with db._read_ctx() as conn:
+            raw = json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?',
+                                          (RESULT_PREFIX + aid,)).fetchone()[0])
+        digest = raw['result']['_compaction_snapshot']
+        assert 'messages' not in raw['result']
+        with db._read_ctx() as conn:
+            snap = conn.execute('SELECT value FROM state_meta WHERE key=?', (snapshot_prefix + digest,)).fetchone()
+        assert snap is not None and len(json.loads(snap[0])['messages']) == 3
+        restored = admission_result(db, aid)['result']
+        assert restored['messages'] == rewritten and restored['_compressed'] is True
+        snap_row = db.get_session('cmp')
+        rt.mutate_runtime_session(db, epoch=epoch, principal_id='human', session_id='cmp', request_id='del',
+                                  operation='delete', payload={}, expected_revision=snap_row['runtime_revision'],
+                                  expected_generation=snap_row['runtime_generation'])
+        with db._read_ctx() as conn:
+            assert conn.execute('SELECT 1 FROM state_meta WHERE key=?', (snapshot_prefix + digest,)).fetchone() is None
+        assert admission_result(db, aid)['result'].get('messages') == []
+
+
 def test_tombstones_past_the_retry_horizon_are_reclaimed_by_the_prune_pass(tmp_path, monkeypatch):
     """Deletion tombstones keep byte-exact retry replies for the 7-day horizon, then the maintenance
     prune pass reclaims every row they hold but the deletion fence itself (B2-06)."""
