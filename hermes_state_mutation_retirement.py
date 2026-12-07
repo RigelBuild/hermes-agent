@@ -468,9 +468,9 @@ def prune_retired_tombstones(conn, older_than=RETRY_HORIZON_S):
         conn.execute('DELETE FROM state_meta WHERE key IN (?,?,?)', (key, RESULT_PREFIX + row['admission_id'],
                      identity_key(row['principal_id'], row['target_session_id'], row['request_id'])))
     conn.execute(f'DELETE FROM state_meta WHERE key GLOB ? AND {_EXPIRED}', (WORKER_PREFIX + '*', cutoff))
+    _reclaim_policies(conn, cutoff)  # before the sweep markers it reads expire below
     for prefix in (RETIRED_PREFIX, ROUTE_FENCE_PREFIX):
         _reclaim_expired(conn, prefix, cutoff)
-    _reclaim_policies(conn, cutoff)
 
 
 def _reclaim_policies(conn, cutoff):
