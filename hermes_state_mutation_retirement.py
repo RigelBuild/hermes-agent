@@ -101,15 +101,30 @@ def _compact_result(conn, admission_id):
 RESULT_KEEP_TURNS = 20
 
 
+# A result row already in the shape this pass writes: ``result`` is an object whose ``messages`` is
+# empty (or absent) and that has none of the other transcript copies. The pass skips such a row on
+# this predicate, which SQLite evaluates on the stored text, so no body is decoded (RIG-16115).
+# ``json_valid`` keeps a malformed row out of the skip: it still reaches ``load_result``, as before.
+_TRIMMED_RESULT_SQL = (
+    "CASE WHEN json_valid(m.value) THEN coalesce(json_type(m.value, '$.result') = 'object' AND "
+    "(json_type(m.value, '$.result.messages') IS NULL OR (json_type(m.value, '$.result.messages') = 'array' "
+    "AND json_array_length(m.value, '$.result.messages') = 0)) AND "
+    + " AND ".join(f"json_type(m.value, '$.result.{f}') IS NULL" for f in sorted(_TRANSCRIPT_FIELDS - {'messages'}))
+    + ", 0) ELSE 0 END")
+
+
 def compact_settled_results(conn, *, keep=RESULT_KEEP_TURNS):
     """Strip the transcript copies from every terminal result except each session's newest *keep*
     turns (by admission ``seq``). Idempotent: a stripped row rewrites to the same value. Returns the
-    number of rows changed. Runs in the startup and nightly maintenance pass."""
+    number of rows changed. Runs in the startup and nightly maintenance pass. A row already in the
+    stripped shape (``_TRIMMED_RESULT_SQL``) is not selected, so a pass re-reads only rows that still
+    carry a transcript copy."""
     from hermes_state_terminal import RESULT_PREFIX, encode_result, load_result
     stale = conn.execute(
-        "SELECT admission_id FROM (SELECT admission_id, ROW_NUMBER() OVER "
+        "SELECT a.admission_id FROM (SELECT admission_id, ROW_NUMBER() OVER "
         "(PARTITION BY target_session_id ORDER BY seq DESC) AS rn FROM session_admissions "
-        "WHERE status='terminal') WHERE rn > ?", (keep,)).fetchall()
+        "WHERE status='terminal') a JOIN state_meta m ON m.key = (? || a.admission_id) "
+        f"WHERE a.rn > ? AND NOT ({_TRIMMED_RESULT_SQL})", (RESULT_PREFIX, keep)).fetchall()
     changed = 0
     for (admission_id,) in stale:
         saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
